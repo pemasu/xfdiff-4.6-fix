@@ -1,0 +1,326 @@
+--- a/configure.ac	2006-05-23 15:27:56.000000000 +0000
++++ b/configure.ac	2026-12-27 09:37:40.250106079 +0000
+@@ -43,7 +43,6 @@
+ XDT_CHECK_PACKAGE([GLIB], [glib-2.0], [2.6.0])
+ XDT_CHECK_PACKAGE([GTK], [gtk+-2.0], [2.2.0])
+ dnl Check for required packages 
+-XDT_CHECK_PACKAGE([LIBTUBO], [libtubo], [4.5.0])
+ 
+ dnl Check for i18n support
+ XDT_I18N([af ar az bg bn_IN ca cs de el en_CA en_GB es es_MX et eu fa fi fr gu he hi hu it ja ko lt mr ms nb_NO nl pa pl pt_PT pt_BR ru sk sv ta tr uk vi zh_CN zh_TW])
+--- a/src/Makefile.am	2006-05-20 01:34:21.000000000 +0000
++++ b/src/Makefile.am	2026-12-27 09:37:40.253106079 +0000
+@@ -21,12 +21,10 @@
+ xfdiff4_CFLAGS = 							\
+ 	-DPACKAGE_DATA_DIR=\""$(datadir)"\" 				\
+ 	-DPACKAGE_LOCALE_DIR=\""$(localedir)"\" 			\
+-	@LIBTUBO_CFLAGS@ 						\
+ 	@GLIB_CFLAGS@ 							\
+ 	@GTK_CFLAGS@
+ 	
+ xfdiff4_LDADD =    							\
+-	@LIBTUBO_LIBS@							\
+ 	@GLIB_LIBS@							\
+ 	@GTK_LIBS@
+ 
+--- a/src/xfdiff.c	2026-12-27 09:26:07.730081313 +0000
++++ b/src/xfdiff.c	2026-12-27 09:37:22.066105429 +0000
+@@ -94,9 +94,7 @@
+ insert_void (GtkTextBuffer * buffer)
+ {
+   GdkColor gray;
+-  GtkTextIter start,end;
+-  int i;
+-  char *space=" ";
++  GtkTextIter end;
+   GtkTextTag *tag;
+   
+   tag=gtk_text_tag_table_lookup(gtk_text_buffer_get_tag_table(buffer),"bg_gray");
+@@ -106,16 +104,19 @@
+                               "background_gdk", &gray,
+                               NULL);
+   }
+-  gtk_text_buffer_get_iter_at_offset (buffer, &end, 0);
+-  gtk_text_iter_forward_to_end (&end);
+-  for (i=0;i<255;i++) 
+-	  gtk_text_buffer_insert (buffer, &end, space, 1);
+-  space="\n"; 
+-  gtk_text_buffer_insert (buffer, &end, space, 1);
+-  
+-  start=end;
+-  gtk_text_iter_backward_chars (&start, 256);
+-  gtk_text_buffer_apply_tag_by_name (buffer, "bg_gray", &start, &end);
++  {
++    /* one insertion of 255 spaces and a newline, instead of 256
++     * single character insertions (very slow with many lines) */
++    static char void_line[257];
++    if (!void_line[0])
++    {
++      memset (void_line, ' ', 255);
++      void_line[255] = '\n';
++      void_line[256] = 0;
++    }
++    gtk_text_buffer_get_end_iter (buffer, &end);
++    gtk_text_buffer_insert_with_tags_by_name (buffer, &end, void_line, 256, "bg_gray", NULL);
++  }
+ }
+ 
+ static void
+@@ -1009,8 +1010,13 @@
+ }
+ 
+ #else
+-#include <tubo.h>
+-void *tubo_object=NULL;
++/* diff is run directly (fork + exec + pipe), libtubo is no longer used:
++ * libtubo made the program itself continue in a forked copy, in which
++ * the helper threads of pango/fontconfig no longer exist, so the program
++ * could freeze for ever while drawing text. It also delivered only one
++ * line of diff output per timer tick. */
++pid_t diff_pid = 0;		/* pid of running diff, 0 if none */
++static int sync_count;
+ static int top_bufferline[2], 
+ 	   bottom_bufferline[2],
+ 	   current_line[2],
+@@ -1143,29 +1149,10 @@
+     }
+ }
+ 
+-static
+-void fork_function (void *data)
+-{
+-    char **argument = (char **)data;
+-
+-    execvp(argument[0], argument);
+-    fprintf(stderr, "CHILD could not execvp: this should not happen");
+-    fprintf(stderr, "Do you have %s in your path?", argument[0]);
+-    fflush(NULL);
+-    usleep(500000);
+-    _exit(123);
+-}
+-    
+-
+-static void fork_finished_function (pid_t pid, void *user_data){
+-    tubo_object=NULL;
+-}
+-
+ /* Process one complete line of diff output. */
+ static int
+ operate_stdout_line(char *line)
+ {
+-    static int  sync_count;
+     static int file_line_number[2],file_skiplines[2];
+     
+     switch (line[0]){
+@@ -1184,14 +1171,20 @@
+ 	diff_section=TRUE;
+ 	return TRUE;
+       default:
+-        if (!diff_section) return TRUE;
++        if (!diff_section) {
++	  /* before the first block: file headers are of no interest,
++	   * anything else is a message from diff (errors, binary files) */
++	  if (strncmp (line, "--- ", 4) && strncmp (line, "+++ ", 4) && line[0] != '\n' && line[0]) {
++	    show_diag ("diff> "); show_diag (line);
++	    if (line[strlen (line) - 1] != '\n') show_diag ("\n");
++	  }
++	  return TRUE;
++	}
+         switch (line[0]){
+           case ' ':
+ 	    if (diff_subsection) {
+ 		add_previous_polygon();
+ 		add_synchronization_lines(&sync_count);
+-		configure_event (drawA, NULL);
+-		while (gtk_events_pending()) gtk_main_iteration();
+ 	    }
+ 	    add_equal_line(line+1);
+ 	    break;
+@@ -1210,44 +1203,6 @@
+     return TRUE;
+ }
+ 
+-/* libtubo hands lines over in pieces of at most 255 bytes:
+- * n > 0  means the piece has no terminating newline (line continues),
+- * n == 0 means the piece is the end of the line (newline included).
+- * Reassemble the pieces so that lines of any length can be processed.
+- * Each stream (stdout, stderr) has its own accumulator. */
+-static GString *line_acc[2] = { NULL, NULL };
+-
+-static int
+-operate_chunk(int which, int n, void *data)
+-{
+-    GString *acc;
+-    int retval;
+-
+-    if (!line_acc[which]) line_acc[which] = g_string_new ("");
+-    acc = line_acc[which];
+-    if (n > 0)
+-    {
+-	g_string_append_len (acc, (const gchar *) data, n);
+-	return TRUE;
+-    }
+-    g_string_append (acc, (const gchar *) data);
+-    retval = operate_stdout_line (acc->str);
+-    g_string_truncate (acc, 0);
+-    return retval;
+-}
+-
+-static int
+-operate_stdout(int n, void *data, void *user_data)
+-{
+-    return operate_chunk (0, n, data);
+-}
+-
+-static int
+-operate_stderr(int n, void *data, void *user_data)
+-{
+-    return operate_chunk (1, n, data);
+-}
+-
+ /* Create a unified patch file (patchO) of the differences between
+  * filename[0] and filename[1] by running "diff -u" with its standard
+  * output redirected straight to the patch file. No line length limit
+@@ -1368,7 +1323,16 @@
+   char *arguments[10];
+   /*time_t t=time(NULL);*/
+   int i;
+-
++  int outpipe[2], status;
++  static int busy = 0;
++  FILE *diff_out;
++  GString *diff_line;
++  GTimer *timer;
++  int far_away[2], no_skip[2];
++
++  /* events are processed while diff output is being read: do not
++   * allow a second comparison to start before the first is done */
++  if (busy) return FALSE;
+ 
+   if (!pre_diff ()) return FALSE;
+ 
+@@ -1423,18 +1387,86 @@
+   cleanP();
+   diff_section=FALSE;
+   diff_is_done=0;
+-  for (i=0; i<2; i++) if (line_acc[i]) g_string_truncate (line_acc[i], 0);
+-  tubo_object= Tubo_full  (fork_function,arguments,
+-	    fork_finished_function,
+-	    NULL,
+-	    operate_stdout,
+-	    operate_stderr,
+-	    NULL,15);
++  sync_count=0;
++  diff_subsection=FALSE;
+ 
+-  while (tubo_object){
++  if (pipe (outpipe) < 0)
++  {
++    show_diag ("xfdiff> *** pipe: ");
++    show_diag ((gchar *) g_strerror (errno));
++    show_diag ("\n");
++    for (i=0; i<2; i++) if (skip_file[i]){
++      fclose(skip_file[i]);
++      skip_file[i]=NULL;
++    }
++    diff_is_done=1;
++    return FALSE;
++  }
++  diff_pid = fork ();
++  if (diff_pid < 0)
++  {
++    show_diag ("xfdiff> *** fork: ");
++    show_diag ((gchar *) g_strerror (errno));
++    show_diag ("\n");
++    close (outpipe[0]);
++    close (outpipe[1]);
++    for (i=0; i<2; i++) if (skip_file[i]){
++      fclose(skip_file[i]);
++      skip_file[i]=NULL;
++    }
++    diff_pid=0;
++    diff_is_done=1;
++    return FALSE;
++  }
++  if (diff_pid == 0)
++  {				/* child: nothing but exec diff */
++    dup2 (outpipe[1], STDOUT_FILENO);
++    dup2 (outpipe[1], STDERR_FILENO);
++    close (outpipe[0]);
++    close (outpipe[1]);
++    execvp (arguments[0], arguments);
++    fprintf (stderr, "Could not execute %s: do you have it in your path?\n", arguments[0]);
++    _exit (127);
++  }
++  /* parent: read the output of diff, complete lines of any length */
++  busy = 1;
++  close (outpipe[1]);
++  diff_out = fdopen (outpipe[0], "r");
++  diff_line = g_string_new ("");
++  timer = g_timer_new ();
++  while (diff_out && read_full_line (diff_out, diff_line))
++  {
++    operate_stdout_line (diff_line->str);
++    /* keep the interface alive, but only now and then: processing
++     * events after every line or block is what takes the time */
++    if (g_timer_elapsed (timer, NULL) > 0.2)
++    {
+       while (gtk_events_pending()) gtk_main_iteration();
+-      usleep(50);
++      g_timer_start (timer);
++    }
++  }
++  g_timer_destroy (timer);
++  g_string_free (diff_line, TRUE);
++  if (diff_out) fclose (diff_out); else close (outpipe[0]);
++  while (waitpid (diff_pid, &status, 0) < 0 && errno == EINTR);
++  diff_pid = 0;
++
++  if (diff_section)
++  {
++    /* a difference at the very end of the files has no equal line
++     * after it: close that last block here. */
++    if (diff_subsection)
++    {
++      add_previous_polygon();
++      add_synchronization_lines(&sync_count);
++      diff_subsection=FALSE;
++    }
++    /* show the rest of both files, after the last different block */
++    far_away[0] = far_away[1] = G_MAXINT;
++    no_skip[0] = no_skip[1] = 0;
++    advance_buffers (far_away, no_skip);
+   }
++  busy = 0;
+   for (i=0; i<2; i++) if (skip_file[i]){
+     fclose(skip_file[i]);
+     skip_file[i]=NULL;
+--- a/src/xfdiff_misc.c	2006-05-20 01:34:21.000000000 +0000
++++ b/src/xfdiff_misc.c	2026-12-27 09:37:22.066105429 +0000
+@@ -38,7 +38,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+-#include <tubo.h>
++#include <signal.h>
+ #include <glob.h>
+ 
+ #include "xfdiff.h"
+@@ -59,7 +59,7 @@
+ #define FONT_SELECTION 1
+ #define COLOR_SELECTION 2
+ 
+-extern void *tubo_object;
++extern pid_t diff_pid;
+ static gboolean xf_result;
+ static void
+ xf_button (GtkWidget * widget, gpointer data)
+@@ -276,7 +276,7 @@
+ xfdiff_abort (int why)
+ {
+   gtk_widget_hide(diff); 
+-  if (tubo_object) TuboCancel(tubo_object, NULL, NULL);
++  if (diff_pid > 0) kill (diff_pid, SIGTERM);
+   /* clean up: */
+ #ifdef AUTOSAVE
+   cb_save_defaults (NULL, NULL);
